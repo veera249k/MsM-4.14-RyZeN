@@ -53,7 +53,7 @@ jobs:
           grep -q '^CONFIG_IKCONFIG=y$' ../shipped-image.config
           cp arch/arm64/configs/vendor/violet-perf_defconfig ../source-violet-perf_defconfig
 
-      - name: Resolve both configurations non-interactively
+      - name: Resolve both configurations with Violet CPU topology
         working-directory: kernel-source
         run: |
           set -euo pipefail
@@ -61,17 +61,28 @@ jobs:
           cp ../shipped-image.config out-shipped/.config
           cp ../source-violet-perf_defconfig out-source/.config
 
-          # olddefconfig never prompts; fail fast if Kconfig resolution stalls.
+          # The release image predates these required mask symbols. Reuse
+          # the exact masks from this device's pinned Violet defconfig.
+          grep -q '^CONFIG_LITTLE_CPU_MASK=63$' ../source-violet-perf_defconfig
+          grep -q '^CONFIG_BIG_CPU_MASK=192$' ../source-violet-perf_defconfig
+          sed -i '/^CONFIG_LITTLE_CPU_MASK=/d; /^CONFIG_BIG_CPU_MASK=/d' out-shipped/.config
+          printf '\nCONFIG_LITTLE_CPU_MASK=63\nCONFIG_BIG_CPU_MASK=192\n' >> out-shipped/.config
+
           timeout 180s make O=out-shipped ARCH=arm64 olddefconfig 2>&1 | tee ../shipped-olddefconfig.log
           timeout 180s make O=out-source ARCH=arm64 olddefconfig 2>&1 | tee ../source-olddefconfig.log
 
-          test -s out-shipped/.config
-          test -s out-source/.config
-          grep -q '^CONFIG_LOCALVERSION' out-shipped/.config
-          grep -q '^CONFIG_LOCALVERSION' out-source/.config
+          ! grep -Eqi 'aborted!|\(NEW\)' ../shipped-olddefconfig.log ../source-olddefconfig.log
+          grep -q '^CONFIG_LITTLE_CPU_MASK=63$' out-shipped/.config
+          grep -q '^CONFIG_BIG_CPU_MASK=192$' out-shipped/.config
+          grep -q '^CONFIG_LITTLE_CPU_MASK=63$' out-source/.config
+          grep -q '^CONFIG_BIG_CPU_MASK=192$' out-source/.config
+          test -s out-shipped/include/config/auto.conf
+          test -s out-source/include/config/auto.conf
 
-          make -s O=out-shipped ARCH=arm64 kernelrelease | tee ../shipped-config-kernelrelease.txt
-          make -s O=out-source ARCH=arm64 kernelrelease | tee ../source-config-kernelrelease.txt
+          make -s O=out-shipped ARCH=arm64 kernelrelease > ../shipped-config-kernelrelease.txt
+          make -s O=out-source ARCH=arm64 kernelrelease > ../source-config-kernelrelease.txt
+          test "$(wc -l < ../shipped-config-kernelrelease.txt)" -eq 1
+          test "$(wc -l < ../source-config-kernelrelease.txt)" -eq 1
           cp out-shipped/.config ../resolved-shipped.config
           cp out-source/.config ../resolved-source-defconfig.config
 
@@ -136,7 +147,7 @@ jobs:
               "Source commit: 91e4b010d93445eb24017c8734d4a6c0de5b8d35",
               "Shipped release: RyZeN-violet-Q-dtbo-20211116-0852.zip",
               "Comparison: extracted shipped Image.gz-dtb config vs source violet-perf_defconfig",
-              "Both configs were resolved against the pinned source tree; shipped config used oldconfig with explicit defaults for new symbols.",
+              "Both configs were resolved against the pinned source tree. Missing LITTLE/BIG CPU masks in the shipped config were filled from the pinned Violet defconfig (63/192); unresolved Kconfig prompts are fatal.",
               "",
           ]
           changed_total = 0
