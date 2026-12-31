@@ -86,9 +86,10 @@ jobs:
           check_mask out-source/.config CONFIG_LITTLE_CPU_MASK 63 0x3f
           check_mask out-source/.config CONFIG_BIG_CPU_MASK 192 0xc0
 
-          # olddefconfig writes .config; syncconfig generates auto.conf.
-          make O=out-shipped ARCH=arm64 syncconfig
-          make O=out-source ARCH=arm64 syncconfig
+          # Linux 4.14 generates auto.conf through this declared target;
+          # its dependency invokes silentoldconfig when the files are absent.
+          make O=out-shipped ARCH=arm64 include/config/auto.conf
+          make O=out-source ARCH=arm64 include/config/auto.conf
           for f in out-shipped/include/config/auto.conf out-source/include/config/auto.conf; do
             if [ ! -s "$f" ]; then echo "FAIL: missing generated config $f"; find "$(dirname "$f")" -maxdepth 2 -type f -print || true; exit 1; fi
           done
