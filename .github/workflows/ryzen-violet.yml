@@ -71,13 +71,23 @@ jobs:
           timeout 180s make O=out-shipped ARCH=arm64 olddefconfig 2>&1 | tee ../shipped-olddefconfig.log
           timeout 180s make O=out-source ARCH=arm64 olddefconfig 2>&1 | tee ../source-olddefconfig.log
 
-          ! grep -Eqi 'aborted!|\(NEW\)' ../shipped-olddefconfig.log ../source-olddefconfig.log
-          grep -q '^CONFIG_LITTLE_CPU_MASK=63$' out-shipped/.config
-          grep -q '^CONFIG_BIG_CPU_MASK=192$' out-shipped/.config
-          grep -q '^CONFIG_LITTLE_CPU_MASK=63$' out-source/.config
-          grep -q '^CONFIG_BIG_CPU_MASK=192$' out-source/.config
-          test -s out-shipped/include/config/auto.conf
-          test -s out-source/include/config/auto.conf
+          if grep -Eqi 'aborted!|\(NEW\)' ../shipped-olddefconfig.log ../source-olddefconfig.log; then
+            echo 'FAIL: Kconfig reported an unresolved prompt.'
+            exit 1
+          fi
+          check_mask() {
+            file="$1" key="$2" decimal="$3" hexadecimal="$4"
+            value="$(sed -n "s/^${key}=//p" "$file" | tail -n 1)"
+            echo "${file}: ${key}=${value:-MISSING}"
+            case "$value" in "$decimal"|"$hexadecimal") ;; *) echo "FAIL: unexpected ${key}"; return 1 ;; esac
+          }
+          check_mask out-shipped/.config CONFIG_LITTLE_CPU_MASK 63 0x3f
+          check_mask out-shipped/.config CONFIG_BIG_CPU_MASK 192 0xc0
+          check_mask out-source/.config CONFIG_LITTLE_CPU_MASK 63 0x3f
+          check_mask out-source/.config CONFIG_BIG_CPU_MASK 192 0xc0
+          for f in out-shipped/include/config/auto.conf out-source/include/config/auto.conf; do
+            if [ ! -s "$f" ]; then echo "FAIL: missing generated config $f"; find "$(dirname "$f")" -maxdepth 2 -type f -print || true; exit 1; fi
+          done
 
           make -s O=out-shipped ARCH=arm64 kernelrelease > ../shipped-config-kernelrelease.txt
           make -s O=out-source ARCH=arm64 kernelrelease > ../source-config-kernelrelease.txt
@@ -186,6 +196,8 @@ jobs:
             resolved-shipped.config
             resolved-source-defconfig.config
             shipped-config-kernelrelease.txt
-            source-config-kernelrelease.txt\n            out-shipped-oldconfig.log
+            source-config-kernelrelease.txt
+            shipped-olddefconfig.log
+            source-olddefconfig.log
           if-no-files-found: warn
           retention-days: 7
