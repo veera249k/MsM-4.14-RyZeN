@@ -60,12 +60,38 @@ jobs:
           mkdir -p out-shipped out-source
           cp ../shipped-image.config out-shipped/.config
           cp ../source-violet-perf_defconfig out-source/.config
-          make O=out-shipped ARCH=arm64 olddefconfig
-          make O=out-source ARCH=arm64 olddefconfig
-          cp out-shipped/.config ../resolved-shipped.config
-          cp out-source/.config ../resolved-source-defconfig.config
-          make -s O=out-shipped ARCH=arm64 kernelrelease > ../shipped-config-kernelrelease.txt
-          make -s O=out-source ARCH=arm64 kernelrelease > ../source-config-kernelrelease.txt
+          # The shipped config can contain symbols unknown to this source tree.
+          # Feed defaults for every NEW prompt, then reject incomplete resolution.
+          python3 - <<'PY'
+          import subprocess
+          from pathlib import Path
+
+          def resolve(out):
+              log = subprocess.run(
+                  ["make", f"O={out}", "ARCH=arm64", "oldconfig"],
+                  input="\\n" * 2048, text=True,
+                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+              )
+              Path(f"../{out}-oldconfig.log").write_text(log.stdout, encoding="utf-8")
+              if log.returncode:
+                  raise SystemExit(f"{out}: oldconfig failed ({log.returncode})")
+              config = Path(out) / ".config"
+              if not config.is_file() or "CONFIG_LOCALVERSION" not in config.read_text(errors="replace"):
+                  raise SystemExit(f"{out}: resolved .config missing or incomplete")
+
+          resolve("out-shipped")
+          subprocess.run(["make", "O=out-source", "ARCH=arm64", "olddefconfig"], check=True)
+          for out, name in [
+              ("out-shipped", "resolved-shipped.config"),
+              ("out-source", "resolved-source-defconfig.config")
+          ]:
+              subprocess.run(
+                  ["make", "-s", f"O={out}", "ARCH=arm64", "kernelrelease"],
+                  check=True, stdout=open(f"../{out}-kernelrelease.tmp", "w")
+              )
+              Path(f"../{name}").write_bytes((Path(out) / ".config").read_bytes())
+          Path("../shipped-config-kernelrelease.txt").write_text(Path("../out-shipped-kernelrelease.tmp").read_text())
+          Path("../source-config-kernelrelease.txt").write_text(Path("../out-source-kernelrelease.tmp").read_text())
 
       - name: Compare performance-critical configuration provenance
         run: |
@@ -128,7 +154,7 @@ jobs:
               "Source commit: 91e4b010d93445eb24017c8734d4a6c0de5b8d35",
               "Shipped release: RyZeN-violet-Q-dtbo-20211116-0852.zip",
               "Comparison: extracted shipped Image.gz-dtb config vs source violet-perf_defconfig",
-              "Both configs were independently resolved with olddefconfig; no tuning changes were applied.",
+              "Both configs were resolved against the pinned source tree; shipped config used oldconfig with explicit defaults for new symbols.",
               "",
           ]
           changed_total = 0
@@ -167,6 +193,6 @@ jobs:
             resolved-shipped.config
             resolved-source-defconfig.config
             shipped-config-kernelrelease.txt
-            source-config-kernelrelease.txt
+            source-config-kernelrelease.txt\n            out-shipped-oldconfig.log
           if-no-files-found: warn
           retention-days: 7
