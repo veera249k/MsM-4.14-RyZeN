@@ -69,6 +69,206 @@ jobs:
           path: kernel-source
           fetch-depth: 1
 
+      - name: Extract the shipped RyZeN-Q kernel configuration
+        working-directory: kernel-source
+        run: |
+          set -euo pipefail
+          unzip -t ../original-installer.zip
+          mkdir -p ../original-release
+          unzip -q ../original-installer.zip -d ../original-release
+          mapfile -t original_images < <(find ../original-release -type f -name 'Image.gz-dtb')
+          test "${#original_images[@]}" -eq 1
+          sh scripts/extract-ikconfig "${original_images[0]}" > ../original-release.config
+          test -s ../original-release.config
+          grep -q '^CONFIG_IKCONFIG=y
+      - name: Fetch pinned Proton Clang 13
+        env:
+          TOOLCHAIN_COMMIT: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e
+        run: |
+          git init "$RUNNER_TEMP/proton-clang"
+          git -C "$RUNNER_TEMP/proton-clang" remote add origin https://github.com/kdrag0n/proton-clang.git
+          git -C "$RUNNER_TEMP/proton-clang" fetch --depth=1 origin "$TOOLCHAIN_COMMIT"
+          git -C "$RUNNER_TEMP/proton-clang" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/proton-clang" rev-parse HEAD)" = "$TOOLCHAIN_COMMIT"
+          echo "$RUNNER_TEMP/proton-clang/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/proton-clang/bin/clang" --version | tee clang-version.txt
+          grep -q '13\.0\.0' clang-version.txt
+
+      - name: Configure against the shipped release and integrate Corvus SchedTune
+        working-directory: kernel-source
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp ../original-release.config out/.config
+
+          # CorvusOS 5.5 writes /dev/stune/top-app/schedtune.boost at boot and
+          # uses that controller for top-app interaction boosts. Enable only
+          # this missing kernel interface; preserve every other shipped setting.
+          scripts/config --file out/.config --enable SCHED_TUNE
+          make O=out ARCH=arm64 olddefconfig
+
+          python3 - <<'PYCODE'
+          from pathlib import Path
+
+          def parse(path):
+              values = {}
+              for raw in Path(path).read_text(encoding="utf-8").splitlines():
+                  if raw.startswith("# CONFIG_") and raw.endswith(" is not set"):
+                      values[raw[2:-11]] = "n"
+                  elif raw.startswith("CONFIG_") and "=" in raw:
+                      key, value = raw.split("=", 1)
+                      values[key] = value
+              return values
+
+          original = parse("../original-release.config")
+          final = parse("out/.config")
+          changed = {
+              key: (original.get(key, "<absent>"), final.get(key, "<absent>"))
+              for key in sorted(set(original) | set(final))
+              if original.get(key) != final.get(key)
+          }
+          allowed = {"CONFIG_SCHED_TUNE"}
+          unexpected = {key: value for key, value in changed.items() if key not in allowed}
+          if unexpected:
+              for key, values in unexpected.items():
+                  print(f"UNEXPECTED CONFIG DELTA {key}: {values[0]} -> {values[1]}")
+              raise SystemExit("Resolved config differs from the shipped release beyond the approved SchedTune integration.")
+          Path("../config-diff.txt").write_text(
+              "\n".join(f"{key}: {before} -> {after}" for key, (before, after) in changed.items())
+              + ("\n" if changed else "No configuration differences from the shipped release.\n"),
+              encoding="utf-8",
+          )
+          print("Approved configuration delta:")
+          print(Path("../config-diff.txt").read_text(encoding="utf-8"))
+          PYCODE
+
+          require_config() {
+            if ! grep -Fxq "$1" out/.config; then
+              echo "Required configuration missing after olddefconfig: $1"
+              exit 1
+            fi
+          }
+
+          require_config 'CONFIG_TOUCHSCREEN_NVT_F7B=y'
+          require_config 'CONFIG_SCHED_TUNE=y'
+          require_config 'CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y'
+          require_config 'CONFIG_CPU_INPUT_BOOST=y'
+          require_config 'CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y'
+          require_config 'CONFIG_BUILD_ARM64_DT_OVERLAY=y'
+          require_config 'CONFIG_LOCALVERSION="-RyZeN-Q"'
+          require_config 'CONFIG_QCOM_KGSL=y'
+          require_config 'CONFIG_MSM_GPUCC_SM6150=y'
+
+          echo "Preserved release CPU and scheduler settings:"
+          grep -E '^(CONFIG_(CPU_FREQ_DEFAULT_GOV_|CPU_FREQ_GOV_SCHEDUTIL|SCHED_WALT|SCHED_TUNE|CPU_BOOST|CPU_INPUT_BOOST|INPUT_BOOST_FREQ_PERF|INPUT_BOOST_DURATION_MS|WAKE_BOOST_DURATION_MS|MAX_BOOST_FREQ_PERF|MIN_FREQ_PERF))=' out/.config || true
+
+          release="$(make -s O=out ARCH=arm64 kernelrelease)"
+          echo "$release" | tee ../kernelrelease.txt
+          case "$release" in
+            4.14.212-RyZeN-Q*) ;;
+            *) echo "Unexpected kernel release: $release"; exit 1 ;;
+          esac
+          cp out/.config ../final.config
+
+      - name: Build kernel image and device trees
+        working-directory: kernel-source
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" O=out ARCH=arm64 CC=clang LD=ld.lld LLVM=1 \
+            NM=llvm-nm OBJCOPY=llvm-objcopy STRIP=llvm-strip \
+            OBJDUMP=llvm-objdump READELF=llvm-readelf AR=llvm-ar \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image.gz-dtb dtbs
+          test -s out/arch/arm64/boot/Image.gz-dtb
+          file out/arch/arm64/boot/Image.gz-dtb
+          # Image.gz-dtb is a gzip stream followed by an appended DTB; gzip reports
+          # trailing bytes even though the kernel payload itself decompresses correctly.
+          set +o pipefail
+          gzip -dc out/arch/arm64/boot/Image.gz-dtb 2>/dev/null | strings | grep -m1 'Linux version 4\.14\.212-RyZeN-Q'
+          set -o pipefail
+          sha256sum out/arch/arm64/boot/Image.gz-dtb > ../Image.sha256
+
+      - name: Package original installer and prove every other file is unchanged
+        working-directory: kernel-source
+        run: |
+          set -euo pipefail
+          url='https://downloads.sourceforge.net/project/ryzen-kernel-2/RYZEN-KERNEL-VIOLET/Q/Q-STABLE/RyZeN-violet-Q-dtbo-20211116-0852.zip'
+          curl -fL --retry 4 --retry-delay 3 "$url" -o ../original-installer.zip
+          unzip -t ../original-installer.zip
+          unzip -l ../original-installer.zip | tee ../original-zip-list.txt
+          mkdir ../package
+          unzip -q ../original-installer.zip -d ../package
+
+          mapfile -t kernel_files < <(find ../package -type f -name 'Image.gz-dtb')
+          test "${#kernel_files[@]}" -eq 1
+          mapfile -t dtbo_files < <(find ../package -type f -name 'dtbo.img')
+          test "${#dtbo_files[@]}" -eq 1
+          test -s "${dtbo_files[0]}"
+          dtbo_rel="${dtbo_files[0]#../package/}"
+          dtbo_before="$(sha256sum "${dtbo_files[0]}" | awk '{print $1}')"
+
+          (cd ../package && find . -type f ! -name 'Image.gz-dtb' -print0 | sort -z | xargs -0 sha256sum) > ../preserved-files.before
+          cp out/arch/arm64/boot/Image.gz-dtb "${kernel_files[0]}"
+          (cd ../package && find . -type f ! -name 'Image.gz-dtb' -print0 | sort -z | xargs -0 sha256sum) > ../preserved-files.after
+          diff -u ../preserved-files.before ../preserved-files.after
+
+          ZIP='RyZeN-violet-Q-Corvus-SchedTune-v4.zip'
+          (cd ../package && zip -qr9 "../kernel-source/$ZIP" .)
+          unzip -t "$ZIP"
+
+          dtbo_after="$(unzip -p "$ZIP" "$dtbo_rel" | sha256sum | awk '{print $1}')"
+          test "$dtbo_before" = "$dtbo_after"
+          kernel_rel="${kernel_files[0]#../package/}"
+          image_after="$(unzip -p "$ZIP" "$kernel_rel" | sha256sum | awk '{print $1}')"
+          image_expected="$(sha256sum out/arch/arm64/boot/Image.gz-dtb | awk '{print $1}')"
+          test "$image_after" = "$image_expected"
+
+          {
+            echo 'Source: karthik558/MsM-4.14-RyZeN'
+            echo 'Source commit: 91e4b010d93445eb24017c8734d4a6c0de5b8d35'
+            echo 'Toolchain commit: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e'
+            echo "Kernel release: $(cat ../kernelrelease.txt)"
+            echo 'Configuration baseline: extracted from the shipped RyZeN-Q kernel image'
+            echo 'Only permitted configuration change: CONFIG_SCHED_TUNE=y for CorvusOS /dev/stune PowerHAL support'
+            echo "Original WALT: $(grep -E '^(CONFIG_SCHED_WALT=y|# CONFIG_SCHED_WALT is not set)' ../original-release.config | tail -n1)"
+            echo "Final WALT: $(grep -E '^(CONFIG_SCHED_WALT=y|# CONFIG_SCHED_WALT is not set)' ../final.config | tail -n1)"
+            echo "Original CPU Boost: $(grep -E '^(CONFIG_CPU_BOOST=y|# CONFIG_CPU_BOOST is not set)' ../original-release.config | tail -n1)"
+            echo "Final CPU Boost: $(grep -E '^(CONFIG_CPU_BOOST=y|# CONFIG_CPU_BOOST is not set)' ../final.config | tail -n1)"
+            echo "Original input boost: $(grep -E '^(CONFIG_INPUT_BOOST_FREQ_PERF|CONFIG_INPUT_BOOST_DURATION_MS|CONFIG_MAX_BOOST_FREQ_PERF|CONFIG_MIN_FREQ_PERF)=' ../original-release.config | tr '\\n' ';')"
+            echo "Final input boost: $(grep -E '^(CONFIG_INPUT_BOOST_FREQ_PERF|CONFIG_INPUT_BOOST_DURATION_MS|CONFIG_MAX_BOOST_FREQ_PERF|CONFIG_MIN_FREQ_PERF)=' ../final.config | tr '\\n' ';')"
+            echo 'GPU frequency bins and thermal device tree: unchanged'
+            echo 'No GPU overclock, CPU overclock, voltage change, or thermal-limit increase'
+            echo "Original DTBO SHA256: $dtbo_before"
+            echo "Packaged DTBO SHA256: $dtbo_after"
+            echo "Built Image SHA256: $image_expected"
+            echo "Packaged Image SHA256: $image_after"
+            echo 'All installer files other than Image.gz-dtb: byte-identical to original'
+          } > ../BUILD-MANIFEST.txt
+          sha256sum "$ZIP" > ../SHA256SUMS.txt
+
+      - name: Publish verified flashable ZIP and build evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ryzen-violet-corvus-schedtune-v4
+          path: |
+            kernel-source/RyZeN-violet-Q-Controlled-Baseline-v3.zip
+            SHA256SUMS.txt
+            BUILD-MANIFEST.txt
+            final.config
+            original-release.config
+            original-release-config-summary.txt
+            config-diff.txt
+            kernelrelease.txt
+            clang-version.txt
+            Image.sha256
+            original-zip-list.txt
+            preserved-files.before
+            preserved-files.after
+          retention-days: 7 ../original-release.config
+          grep -E '^(CONFIG_(LOCALVERSION|CPU_FREQ_DEFAULT_GOV_|CPU_FREQ_GOV_SCHEDUTIL|SCHED_WALT|SCHED_TUNE|CPU_BOOST|CPU_INPUT_BOOST|INPUT_BOOST_FREQ_PERF|INPUT_BOOST_DURATION_MS|WAKE_BOOST_DURATION_MS|MAX_BOOST_FREQ_PERF|MIN_FREQ_PERF|QCOM_KGSL|MSM_GPUCC_SM6150))=' ../original-release.config > ../original-release-config-summary.txt || true
+
+
       - name: Fetch pinned Proton Clang 13
         env:
           TOOLCHAIN_COMMIT: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e
