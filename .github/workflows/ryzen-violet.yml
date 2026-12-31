@@ -218,13 +218,13 @@ jobs:
           name: ryzen-violet-controlled-baseline-v3
           path: |
             kernel-source/RyZeN-violet-Q-Controlled-Baseline-v3.zip
-            kernel-source/../SHA256SUMS.txt
-            kernel-source/../BUILD-MANIFEST.txt
+            SHA256SUMS.txt
+            BUILD-MANIFEST.txt
             kernel-source/final.config
-            kernel-source/../kernelrelease.txt
-            kernel-source/clang-version.txt
-            kernel-source/Image.sha256
-            kernel-source/../original-zip-list.txt
-            kernel-source/../preserved-files.before
-            kernel-source/../preserved-files.after
+            kernelrelease.txt
+            clang-version.txt
+            Image.sha256
+            original-zip-list.txt
+            preserved-files.before
+            preserved-files.after
           retention-days: 7
