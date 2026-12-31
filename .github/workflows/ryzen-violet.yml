@@ -31,7 +31,7 @@ jobs:
         run: |
           git init toolchain
           git -C toolchain remote add origin https://github.com/kdrag0n/proton-clang.git
-          git -C toolchain fetch --depth=1 origin b4fd512c
+          git -C toolchain fetch --depth=1 origin 9fb011b183fe7e69b04b873ef6533b4b077e3c5e
           git -C toolchain checkout --detach FETCH_HEAD
           echo "$GITHUB_WORKSPACE/toolchain/bin" >> "$GITHUB_PATH"
           toolchain/bin/clang --version | tee clang-version.txt
