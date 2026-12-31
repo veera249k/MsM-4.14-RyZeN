@@ -7,6 +7,7 @@ on:
       - ryzen-violet-build
     paths:
       - ryzen-build-trigger.txt
+      - .github/workflows/ryzen-violet.yml
 
 permissions:
   contents: read
@@ -73,57 +74,23 @@ jobs:
           test "${#kernel_files[@]}" -eq 1
           cp out/arch/arm64/boot/Image.gz-dtb "${kernel_files[0]}"
           test -s "${kernel_files[0]}"
-          overlay='out/arch/arm64/boot/dts/xiaomi/violet-sm6150-overlay.dtbo'
-          test -s "$overlay"
-          # Rebuild Android DTBO using the exact overlay compiled with this
-          # kernel, while retaining the original package's board match metadata.
-          python3 - "$overlay" "$(find package -type f -name 'dtbo.img' -print -quit)" <<'PY'
-          import struct, sys
-          src, dst = sys.argv[1:]
-          data = open(src, 'rb').read()
-          original = open(dst, 'rb').read()
-          if len(data) < 40 or data[:4] != bytes.fromhex('d00dfeed'):
-              raise SystemExit('Built overlay is not a valid flattened device tree')
-          if len(original) < 64:
-              raise SystemExit('Original DTBO image is truncated')
-          h = struct.unpack('>8I', original[:32])
-          magic, old_total, hsize, esize, count, entries_off, page, version = h
-          if magic != 0xd7b7ab1e or hsize != 32 or esize != 32 or count != 1:
-              raise SystemExit(f'Unexpected original DTBO layout: {h!r}; refusing unsafe repack')
-          if page < 512 or page & (page - 1) or entries_off < hsize:
-              raise SystemExit('Original DTBO page/table layout is invalid')
-          old_entry = struct.unpack('>8I', original[entries_off:entries_off+esize])
-          size, old_offset, board_id, board_rev, *custom = old_entry
-          if old_offset + size > len(original) or original[old_offset:old_offset+4] != bytes.fromhex('d00dfeed'):
-              raise SystemExit('Original DTBO entry does not point to a valid FDT')
-          offset = (entries_off + esize + page - 1) // page * page
-          total = offset + len(data)
-          header = struct.pack('>8I', magic, total, hsize, esize, 1, entries_off, page, version)
-          entry = struct.pack('>8I', len(data), offset, board_id, board_rev, *custom)
-          image = bytearray(header + entry)
-          image.extend(bytes(offset - len(image)))
-          image.extend(data)
-          image.extend(bytes((-len(image)) % page))
-          with open(dst, 'wb') as f:
-              f.write(image)
-          check = struct.unpack('>8I', image[:32])
-          ent = struct.unpack('>8I', image[entries_off:entries_off+esize])
-          assert check[0] == magic and check[2:] == (hsize, esize, 1, entries_off, page, version)
-          assert ent[0] == len(data) and ent[1] == offset and ent[2:] == (board_id, board_rev, *custom)
-          assert image[offset:offset+4] == bytes.fromhex('d00dfeed')
-          print(f'DTBO rebuilt: page={page}, board_id={board_id}, board_rev={board_rev}, custom={custom}, overlay={len(data)}, image={len(image)}')
-          PY
-          (cd package && zip -qr9 ../RyZeN-violet-Q-2026-test.zip .)
+          # Keep the DTBO from the original, known-working Android 10
+          # RyZeN release. Replacing it with a newly compiled overlay was an
+          # unnecessary compatibility variable in the previous test package.
+          mapfile -t dtbo_files < <(find package -type f -name 'dtbo.img')
+          test "${#dtbo_files[@]}" -eq 1
+          test -s "${dtbo_files[0]}"
+          (cd package && zip -qr9 ../RyZeN-violet-Q-2026-r1.zip .)
           unzip -t RyZeN-violet-Q-2026-test.zip
           sha256sum RyZeN-violet-Q-2026-test.zip > SHA256SUMS.txt
 
       - name: Publish flashable test ZIP and build evidence
         uses: actions/upload-artifact@v4
         with:
-          name: ryzen-violet-android10-test
+          name: ryzen-violet-android10-r1
           path: |
             RyZeN-violet-Q-2026-test.zip
             SHA256SUMS.txt
             clang-version.txt
             original-zip-list.txt
-          retention-days: 14
+          retention-days: 3
