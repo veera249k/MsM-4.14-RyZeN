@@ -1,0 +1,161 @@
+name: RyZeN Violet Release-Config Kernel Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ryzen-violet-build
+    paths:
+      - .github/workflows/ryzen-violet-release.yml
+      - ryzen-release-build-trigger.txt
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ryzen-violet-release-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout build workflow
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential curl flex git libelf-dev libssl-dev lz4 python3 zip unzip
+
+      - name: Checkout pinned RyZeN-Q kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: karthik558/MsM-4.14-RyZeN
+          ref: 91e4b010d93445eb24017c8734d4a6c0de5b8d35
+          path: kernel-source
+          fetch-depth: 1
+
+      - name: Fetch pinned Proton Clang 13
+        env:
+          TOOLCHAIN_COMMIT: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/proton-clang"
+          git -C "$RUNNER_TEMP/proton-clang" remote add origin https://github.com/kdrag0n/proton-clang.git
+          git -C "$RUNNER_TEMP/proton-clang" fetch --depth=1 origin "$TOOLCHAIN_COMMIT"
+          git -C "$RUNNER_TEMP/proton-clang" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/proton-clang" rev-parse HEAD)" = "$TOOLCHAIN_COMMIT"
+          echo "$RUNNER_TEMP/proton-clang/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/proton-clang/bin/clang" --version | tee clang-version.txt
+          grep -q '13\.0\.0' clang-version.txt
+
+      - name: Recover the shipped config and resolve Violet topology
+        working-directory: kernel-source
+        run: |
+          set -euo pipefail
+          url='https://downloads.sourceforge.net/project/ryzen-kernel-2/RYZEN-KERNEL-VIOLET/Q/Q-STABLE/RyZeN-violet-Q-dtbo-20211116-0852.zip'
+          curl -fL --retry 4 --retry-delay 3 "$url" -o ../original-installer.zip
+          unzip -t ../original-installer.zip
+          mkdir -p ../original-release
+          unzip -q ../original-installer.zip -d ../original-release
+          mapfile -t images < <(find ../original-release -type f -name 'Image.gz-dtb')
+          test "${#images[@]}" -eq 1
+          sh scripts/extract-ikconfig "${images[0]}" > ../shipped-image.config
+          test -s ../shipped-image.config
+          grep -q '^CONFIG_IKCONFIG=y$' ../shipped-image.config
+
+          mkdir -p out
+          cp ../shipped-image.config out/.config
+          # The release config predates these required Violet CPU mask symbols.
+          # Use the exact masks from the pinned Violet defconfig; change no policy knobs.
+          grep -q '^CONFIG_LITTLE_CPU_MASK=63$' arch/arm64/configs/vendor/violet-perf_defconfig
+          grep -q '^CONFIG_BIG_CPU_MASK=192$' arch/arm64/configs/vendor/violet-perf_defconfig
+          sed -i '/^CONFIG_LITTLE_CPU_MASK=/d; /^CONFIG_BIG_CPU_MASK=/d' out/.config
+          printf '\nCONFIG_LITTLE_CPU_MASK=63\nCONFIG_BIG_CPU_MASK=192\n' >> out/.config
+          scripts/config --file out/.config --set-str LOCALVERSION '-RyZeN-Q'
+          timeout 180s make O=out ARCH=arm64 olddefconfig 2>&1 | tee ../olddefconfig.log
+          if grep -Eqi 'aborted!|\(NEW\)' ../olddefconfig.log; then
+            echo 'Unresolved Kconfig prompt; refusing to compile.'
+            exit 1
+          fi
+          make O=out ARCH=arm64 include/config/auto.conf
+          test -s out/include/config/auto.conf
+          grep -Fxq 'CONFIG_LITTLE_CPU_MASK=63' out/.config
+          grep -Fxq 'CONFIG_BIG_CPU_MASK=192' out/.config
+          grep -Fxq 'CONFIG_LOCALVERSION="-RyZeN-Q"' out/.config
+          release="$(make -s O=out ARCH=arm64 kernelrelease)"
+          echo "$release" | tee ../kernelrelease.txt
+          case "$release" in 4.14.212-RyZeN-Q*) ;; *) echo "Unexpected release: $release"; exit 1 ;; esac
+          cp out/.config ../final.config
+
+      - name: Compile kernel and device trees
+        working-directory: kernel-source
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" O=out ARCH=arm64 CC=clang LD=ld.lld LLVM=1 \
+            NM=llvm-nm OBJCOPY=llvm-objcopy STRIP=llvm-strip \
+            OBJDUMP=llvm-objdump READELF=llvm-readelf AR=llvm-ar \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image.gz-dtb dtbs
+          test -s out/arch/arm64/boot/Image.gz-dtb
+          set +o pipefail
+          gzip -dc out/arch/arm64/boot/Image.gz-dtb 2>/dev/null | strings | grep -m1 'Linux version 4\.14\.212-RyZeN-Q'
+          set -o pipefail
+          sha256sum out/arch/arm64/boot/Image.gz-dtb > ../Image.sha256
+
+      - name: Package one ZIP and verify installer integrity
+        working-directory: kernel-source
+        run: |
+          set -euo pipefail
+          mkdir -p ../package
+          unzip -q ../original-installer.zip -d ../package
+          mapfile -t kernel_files < <(find ../package -type f -name 'Image.gz-dtb')
+          mapfile -t dtbo_files < <(find ../package -type f -name 'dtbo.img')
+          test "${#kernel_files[@]}" -eq 1
+          test "${#dtbo_files[@]}" -eq 1
+          dtbo_rel="${dtbo_files[0]#../package/}"
+          dtbo_before="$(sha256sum "${dtbo_files[0]}" | awk '{print $1}')"
+          (cd ../package && find . -type f ! -name 'Image.gz-dtb' -print0 | sort -z | xargs -0 sha256sum) > ../preserved.before
+          cp out/arch/arm64/boot/Image.gz-dtb "${kernel_files[0]}"
+          (cd ../package && find . -type f ! -name 'Image.gz-dtb' -print0 | sort -z | xargs -0 sha256sum) > ../preserved.after
+          diff -u ../preserved.before ../preserved.after
+          ZIP='RyZeN-Violet-ReleaseConfig-R1.zip'
+          (cd ../package && zip -qr9 "../kernel-source/$ZIP" .)
+          unzip -t "$ZIP"
+          dtbo_after="$(unzip -p "$ZIP" "$dtbo_rel" | sha256sum | awk '{print $1}')"
+          test "$dtbo_before" = "$dtbo_after"
+          kernel_rel="${kernel_files[0]#../package/}"
+          image_after="$(unzip -p "$ZIP" "$kernel_rel" | sha256sum | awk '{print $1}')"
+          image_expected="$(sha256sum out/arch/arm64/boot/Image.gz-dtb | awk '{print $1}')"
+          test "$image_after" = "$image_expected"
+          {
+            echo 'Build type: shipped-release-config reconstruction; no performance policy overrides'
+            echo 'Source commit: 91e4b010d93445eb24017c8734d4a6c0de5b8d35'
+            echo 'Toolchain commit: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e'
+            echo "Kernel release: $(cat ../kernelrelease.txt)"
+            echo "Original DTBO SHA256: $dtbo_before"
+            echo "Packaged DTBO SHA256: $dtbo_after"
+            echo "Built Image SHA256: $image_expected"
+            echo "Packaged Image SHA256: $image_after"
+            echo 'All installer files except Image.gz-dtb verified byte-identical'
+            echo 'This is a release-config control build, not yet a proven performance upgrade.'
+          } > ../BUILD-MANIFEST.txt
+          sha256sum "$ZIP" > ../SHA256SUMS.txt
+
+      - name: Upload single flashable ZIP and compact evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ryzen-violet-releaseconfig-r1
+          path: |
+            kernel-source/RyZeN-Violet-ReleaseConfig-R1.zip
+            SHA256SUMS.txt
+            BUILD-MANIFEST.txt
+            kernel-source/final.config
+            kernelrelease.txt
+            clang-version.txt
+            Image.sha256
+          if-no-files-found: error
+          retention-days: 7
