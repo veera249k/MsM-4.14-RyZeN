@@ -47,7 +47,7 @@ jobs:
           grep -q '^CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y$' out/.config
           grep -q '^CONFIG_BUILD_ARM64_DT_OVERLAY=y$' out/.config
           grep -q '^CONFIG_LOCALVERSION="-RyZeN-Q"$' out/.config
-          release="$(make O=out ARCH=arm64 kernelrelease)"
+          release="$(make -s O=out ARCH=arm64 kernelrelease)"
           echo "Kernel release: $release"
           case "$release" in 4.14.212-RyZeN-Q*) ;; *) echo "Unexpected kernel release: $release"; exit 1 ;; esac
 
