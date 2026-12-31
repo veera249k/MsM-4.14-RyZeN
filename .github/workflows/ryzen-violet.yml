@@ -48,7 +48,13 @@ jobs:
 
       - name: Build kernel image and device trees
         run: |
+          # Linux 4.14 does not consistently honor LLVM=1 for host-side
+          # symbol and image tools when CROSS_COMPILE is also set. Pin these
+          # explicitly to the matching LLVM utilities to avoid GNU binutils
+          # misreading ELF RELR sections emitted by the pinned Clang linker.
           make -j"$(nproc)" O=out ARCH=arm64 CC=clang LD=ld.lld LLVM=1 \
+            NM=llvm-nm OBJCOPY=llvm-objcopy STRIP=llvm-strip \
+            OBJDUMP=llvm-objdump READELF=llvm-readelf AR=llvm-ar \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             Image.gz-dtb dtbs
