@@ -42,7 +42,58 @@ jobs:
       - name: Configure release-matched Violet kernel
         run: |
           make O=out ARCH=arm64 vendor/violet-perf_defconfig
-          grep -q '^CONFIG_MACH_XIAOMI_F7B=y$' out/.config
+          grep -q '^CONFIG_TOUCHSCREEN_NVT_F7B=y
+          grep -q '^CONFIG_SCHED_WALT=y$' out/.config
+          grep -q '^CONFIG_SCHED_TUNE=y$' out/.config
+          grep -q '^CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y$' out/.config
+          grep -q '^CONFIG_BUILD_ARM64_DT_OVERLAY=y$' out/.config
+          grep -q '^CONFIG_LOCALVERSION="-RyZeN-Q"$' out/.config
+          release="$(make O=out ARCH=arm64 kernelrelease)"
+          echo "Kernel release: $release"
+          case "$release" in 4.14.212-RyZeN-Q*) ;; *) echo "Unexpected kernel release: $release"; exit 1 ;; esac
+
+      - name: Build kernel image and device trees
+        run: |
+          make -j"$(nproc)" O=out ARCH=arm64 CC=clang LD=ld.lld LLVM=1 \
+            NM=llvm-nm OBJCOPY=llvm-objcopy STRIP=llvm-strip \
+            OBJDUMP=llvm-objdump READELF=llvm-readelf AR=llvm-ar \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image.gz-dtb dtbs
+          test -s out/arch/arm64/boot/Image.gz-dtb
+          file out/arch/arm64/boot/Image.gz-dtb
+          strings out/arch/arm64/boot/Image.gz-dtb | grep -m1 'Linux version 4\.14\.212-RyZeN-Q'
+
+      - name: Package original installer with new kernel only
+        run: |
+          url='https://downloads.sourceforge.net/project/ryzen-kernel-2/RYZEN-KERNEL-VIOLET/Q/Q-STABLE/RyZeN-violet-Q-dtbo-20211116-0852.zip'
+          curl -fL --retry 4 --retry-delay 3 "$url" -o original-installer.zip
+          unzip -l original-installer.zip | tee original-zip-list.txt
+          mkdir package
+          unzip -q original-installer.zip -d package
+          mapfile -t kernel_files < <(find package -type f -name 'Image.gz-dtb')
+          test "${#kernel_files[@]}" -eq 1
+          cp out/arch/arm64/boot/Image.gz-dtb "${kernel_files[0]}"
+          test -s "${kernel_files[0]}"
+          mapfile -t dtbo_files < <(find package -type f -name 'dtbo.img')
+          test "${#dtbo_files[@]}" -eq 1
+          test -s "${dtbo_files[0]}"
+          ZIP='RyZeN-violet-Q-release-matched.zip'
+          (cd package && zip -qr9 "../$ZIP" .)
+          unzip -t "$ZIP"
+          sha256sum "$ZIP" > SHA256SUMS.txt
+
+      - name: Publish one flashable ZIP and verification evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ryzen-violet-android10-release-matched
+          path: |
+            RyZeN-violet-Q-release-matched.zip
+            SHA256SUMS.txt
+            clang-version.txt
+            original-zip-list.txt
+          retention-days: 3
+ out/.config
           grep -q '^CONFIG_SCHED_WALT=y$' out/.config
           grep -q '^CONFIG_SCHED_TUNE=y$' out/.config
           grep -q '^CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y$' out/.config
