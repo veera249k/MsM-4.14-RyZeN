@@ -1,90 +1,149 @@
 name: RyZeN Violet Gaming-Tuned Build
+
 on:
   workflow_dispatch:
   push:
     branches:
       - ryzen-violet-build
     paths:
-      - ryzen-build-trigger.txt
       - .github/workflows/ryzen-violet.yml
+      - ryzen-build-trigger.txt
 
 permissions:
   contents: read
+
+concurrency:
+  group: ryzen-violet-gaming-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Install build and validation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev lz4 python3 python3-yaml zip unzip
+
+      - name: Validate workflow YAML and every embedded shell script
+        run: |
+          python3 - <<'PYCODE'
+          import subprocess
+          import yaml
+
+          path = ".github/workflows/ryzen-violet.yml"
+          with open(path, encoding="utf-8") as stream:
+              workflow = yaml.load(stream, Loader=yaml.BaseLoader)
+
+          if not isinstance(workflow.get("jobs"), dict) or "build" not in workflow["jobs"]:
+              raise SystemExit("Workflow is missing the build job")
+
+          checked = 0
+          for job_name, job in workflow["jobs"].items():
+              for index, step in enumerate(job.get("steps", []), start=1):
+                  script = step.get("run")
+                  if script is None:
+                      continue
+                  result = subprocess.run(
+                      ["bash", "-n"], input=script, text=True, capture_output=True
+                  )
+                  if result.returncode:
+                      raise SystemExit(
+                          f"Shell syntax error in {job_name} step {index} "
+                          f"({step.get('name', 'unnamed')}):\n{result.stderr}"
+                      )
+                  checked += 1
+
+          print(f"Workflow YAML valid; {checked} embedded shell scripts pass bash -n.")
+          PYCODE
+
       - name: Checkout exact upstream RyZeN-Q release source
         uses: actions/checkout@v4
         with:
           repository: karthik558/MsM-4.14-RyZeN
           ref: 91e4b010d93445eb24017c8734d4a6c0de5b8d35
+          path: kernel-source
           fetch-depth: 1
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev lz4 python3 zip unzip
-
       - name: Fetch pinned Proton Clang 13
+        env:
+          TOOLCHAIN_COMMIT: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e
         run: |
-          git init toolchain
-          git -C toolchain remote add origin https://github.com/kdrag0n/proton-clang.git
-          git -C toolchain fetch --depth=1 origin 9fb011b183fe7e69b04b873ef6533b4b077e3c5e
-          git -C toolchain checkout --detach FETCH_HEAD
-          echo "$GITHUB_WORKSPACE/toolchain/bin" >> "$GITHUB_PATH"
-          toolchain/bin/clang --version | tee clang-version.txt
+          git init "$RUNNER_TEMP/proton-clang"
+          git -C "$RUNNER_TEMP/proton-clang" remote add origin https://github.com/kdrag0n/proton-clang.git
+          git -C "$RUNNER_TEMP/proton-clang" fetch --depth=1 origin "$TOOLCHAIN_COMMIT"
+          git -C "$RUNNER_TEMP/proton-clang" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/proton-clang" rev-parse HEAD)" = "$TOOLCHAIN_COMMIT"
+          echo "$RUNNER_TEMP/proton-clang/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/proton-clang/bin/clang" --version | tee clang-version.txt
           grep -q '13\.0\.0' clang-version.txt
 
-      - name: Configure and verify gaming profile
+      - name: Configure and verify Violet gaming profile
+        working-directory: kernel-source
         run: |
+          set -euo pipefail
           make O=out ARCH=arm64 vendor/violet-perf_defconfig
 
-          # Keep the release's WALT/SchedTune/CPU-boost implementation.
-          # Use schedutil with quicker upward response and a modest down-rate hold.
-          # Raise only the short touchscreen boost; do not raise hardware OPP ceilings.
-          # Explicitly clear the defconfig's default-performance choice before selecting schedutil.
+          # Schedutil is the dynamic fallback governor; ROM init may set runtime tunables.
+          # Apply a supported big-cluster input-boost step without changing hardware limits.
+          # Preserve WALT, SchedTune, GPU OPPs, and the device thermal policy.
           scripts/config --file out/.config \
             --disable CPU_FREQ_DEFAULT_GOV_PERFORMANCE \
             --enable CPU_FREQ_DEFAULT_GOV_SCHEDUTIL \
-            --set-val SCHEDUTIL_UP_RATE_LIMIT 1000 \
-            --set-val SCHEDUTIL_DOWN_RATE_LIMIT 5000 \
             --set-val INPUT_BOOST_FREQ_PERF 1209600 \
-            --set-val INPUT_BOOST_DURATION_MS 80
+            --set-val INPUT_BOOST_DURATION_MS 64
 
           make O=out ARCH=arm64 olddefconfig
 
-          echo "Resolved CPU scheduling and boost configuration:"
-          grep -E '^(CONFIG_(CPU_FREQ_DEFAULT_GOV_|SCHEDUTIL_(UP|DOWN)_RATE_LIMIT|CPU_BOOST|CPU_INPUT_BOOST|INPUT_BOOST_FREQ_PERF|INPUT_BOOST_DURATION_MS|MAX_BOOST_FREQ_PERF|CPU_FREQ_MIN_PERF))=|^# CONFIG_CPU_FREQ_DEFAULT_GOV_' out/.config || true
+          echo "Resolved configuration:"
+          grep -E '^(CONFIG_(LOCALVERSION|CPU_FREQ_DEFAULT_GOV_|CPU_FREQ_GOV_SCHEDUTIL|SCHED_WALT|SCHED_TUNE|CPU_BOOST|CPU_INPUT_BOOST|INPUT_BOOST_FREQ_PERF|INPUT_BOOST_DURATION_MS|CPU_FREQ_MIN_PERF|MAX_BOOST_FREQ_PERF|QCOM_KGSL|MSM_GPUCC_SM6150|BUILD_ARM64_APPENDED_DTB_IMAGE|BUILD_ARM64_DT_OVERLAY))=' out/.config || true
 
-          grep -q '^CONFIG_TOUCHSCREEN_NVT_F7B=y
-          grep -q '^CONFIG_SCHED_WALT=y$' out/.config
-          grep -q '^CONFIG_SCHED_TUNE=y$' out/.config
-          grep -q '^CONFIG_CPU_BOOST=y$' out/.config
-          grep -q '^CONFIG_CPU_INPUT_BOOST=y$' out/.config
-          grep -q '^CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y$' out/.config
-          grep -q '^CONFIG_SCHEDUTIL_UP_RATE_LIMIT=1000$' out/.config
-          grep -q '^CONFIG_SCHEDUTIL_DOWN_RATE_LIMIT=5000$' out/.config
-          grep -q '^CONFIG_INPUT_BOOST_FREQ_PERF=1209600$' out/.config
-          grep -q '^CONFIG_INPUT_BOOST_DURATION_MS=80$' out/.config
-          grep -q '^CONFIG_MAX_BOOST_FREQ_PERF=2208000$' out/.config
-          grep -q '^CONFIG_CPU_FREQ_MIN_PERF=806400$' out/.config
-          grep -q '^CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y$' out/.config
-          grep -q '^CONFIG_BUILD_ARM64_DT_OVERLAY=y$' out/.config
-          grep -q '^CONFIG_LOCALVERSION="-RyZeN-Q"$' out/.config
-          grep -q '^CONFIG_QCOM_KGSL=y$' out/.config
-          grep -q '^CONFIG_MSM_GPUCC_SM6150=y$' out/.config
-          ! grep -q '^CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y$' out/.config
+          require_config() {
+            if ! grep -Fxq "$1" out/.config; then
+              echo "Required configuration missing after olddefconfig: $1"
+              grep -E '^(CONFIG_(CPU_FREQ_DEFAULT_GOV_|CPU_FREQ_GOV_SCHEDUTIL|SCHED_WALT|SCHED_TUNE|CPU_BOOST|CPU_INPUT_BOOST|INPUT_BOOST_FREQ_PERF|INPUT_BOOST_DURATION_MS|CPU_FREQ_MIN_PERF|MAX_BOOST_FREQ_PERF|QCOM_KGSL|MSM_GPUCC_SM6150))=' out/.config || true
+              exit 1
+            fi
+          }
+
+          require_config 'CONFIG_TOUCHSCREEN_NVT_F7B=y'
+          require_config 'CONFIG_SCHED_WALT=y'
+          require_config 'CONFIG_SCHED_TUNE=y'
+          require_config 'CONFIG_CPU_BOOST=y'
+          require_config 'CONFIG_CPU_INPUT_BOOST=y'
+          require_config 'CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y'
+          require_config 'CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y'
+          require_config 'CONFIG_INPUT_BOOST_FREQ_PERF=1209600'
+          require_config 'CONFIG_INPUT_BOOST_DURATION_MS=64'
+          require_config 'CONFIG_MAX_BOOST_FREQ_PERF=2208000'
+          require_config 'CONFIG_CPU_FREQ_MIN_PERF=806400'
+          require_config 'CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y'
+          require_config 'CONFIG_BUILD_ARM64_DT_OVERLAY=y'
+          require_config 'CONFIG_LOCALVERSION="-RyZeN-Q"'
+          require_config 'CONFIG_QCOM_KGSL=y'
+          require_config 'CONFIG_MSM_GPUCC_SM6150=y'
+
+          if grep -Fxq 'CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y' out/.config; then
+            echo 'Unexpected performance governor selected as default'
+            exit 1
+          fi
 
           release="$(make -s O=out ARCH=arm64 kernelrelease)"
-          echo "$release" | tee kernelrelease.txt
-          case "$release" in 4.14.212-RyZeN-Q*) ;; *) echo "Unexpected kernel release: $release"; exit 1 ;; esac
-          cp out/.config final.config
+          echo "$release" | tee ../kernelrelease.txt
+          case "$release" in
+            4.14.212-RyZeN-Q*) ;;
+            *) echo "Unexpected kernel release: $release"; exit 1 ;;
+          esac
+          cp out/.config ../final.config
 
       - name: Build kernel image and device trees
+        working-directory: kernel-source
         run: |
+          set -euo pipefail
           make -j"$(nproc)" O=out ARCH=arm64 CC=clang LD=ld.lld LLVM=1 \
             NM=llvm-nm OBJCOPY=llvm-objcopy STRIP=llvm-strip \
             OBJDUMP=llvm-objdump READELF=llvm-readelf AR=llvm-ar \
@@ -94,65 +153,68 @@ jobs:
           test -s out/arch/arm64/boot/Image.gz-dtb
           file out/arch/arm64/boot/Image.gz-dtb
           gzip -dc out/arch/arm64/boot/Image.gz-dtb | strings | grep -m1 'Linux version 4\.14\.212-RyZeN-Q'
-          sha256sum out/arch/arm64/boot/Image.gz-dtb > Image.sha256
+          sha256sum out/arch/arm64/boot/Image.gz-dtb > ../Image.sha256
 
-      - name: Package original installer and prove DTBO preservation
+      - name: Package original installer and prove every other file is unchanged
+        working-directory: kernel-source
         run: |
+          set -euo pipefail
           url='https://downloads.sourceforge.net/project/ryzen-kernel-2/RYZEN-KERNEL-VIOLET/Q/Q-STABLE/RyZeN-violet-Q-dtbo-20211116-0852.zip'
-          curl -fL --retry 4 --retry-delay 3 "$url" -o original-installer.zip
-          unzip -l original-installer.zip | tee original-zip-list.txt
-          mkdir package
-          unzip -q original-installer.zip -d package
+          curl -fL --retry 4 --retry-delay 3 "$url" -o ../original-installer.zip
+          unzip -t ../original-installer.zip
+          unzip -l ../original-installer.zip | tee ../original-zip-list.txt
+          mkdir ../package
+          unzip -q ../original-installer.zip -d ../package
 
-          mapfile -t kernel_files < <(find package -type f -name 'Image.gz-dtb')
+          mapfile -t kernel_files < <(find ../package -type f -name 'Image.gz-dtb')
           test "${#kernel_files[@]}" -eq 1
-          kernel_rel="${kernel_files[0]#package/}"
-
-          mapfile -t dtbo_files < <(find package -type f -name 'dtbo.img')
+          mapfile -t dtbo_files < <(find ../package -type f -name 'dtbo.img')
           test "${#dtbo_files[@]}" -eq 1
           test -s "${dtbo_files[0]}"
-          dtbo_rel="${dtbo_files[0]#package/}"
+          dtbo_rel="${dtbo_files[0]#../package/}"
           dtbo_before="$(sha256sum "${dtbo_files[0]}" | awk '{print $1}')"
 
+          (cd ../package && find . -type f ! -name 'Image.gz-dtb' -print0 | sort -z | xargs -0 sha256sum) > ../preserved-files.before
           cp out/arch/arm64/boot/Image.gz-dtb "${kernel_files[0]}"
-          test -s "${kernel_files[0]}"
+          (cd ../package && find . -type f ! -name 'Image.gz-dtb' -print0 | sort -z | xargs -0 sha256sum) > ../preserved-files.after
+          diff -u ../preserved-files.before ../preserved-files.after
 
-          ZIP='RyZeN-violet-Q-Gaming-Tuned-v1.zip'
-          (cd package && zip -qr9 "../$ZIP" .)
+          ZIP='../RyZeN-violet-Q-Gaming-Tuned-v2.zip'
+          (cd ../package && zip -qr9 "$ZIP" .)
           unzip -t "$ZIP"
 
           dtbo_after="$(unzip -p "$ZIP" "$dtbo_rel" | sha256sum | awk '{print $1}')"
           test "$dtbo_before" = "$dtbo_after"
+          kernel_rel="${kernel_files[0]#../package/}"
           image_after="$(unzip -p "$ZIP" "$kernel_rel" | sha256sum | awk '{print $1}')"
           image_expected="$(sha256sum out/arch/arm64/boot/Image.gz-dtb | awk '{print $1}')"
           test "$image_after" = "$image_expected"
 
           {
-            echo "Source: karthik558/MsM-4.14-RyZeN"
-            echo "Source commit: 91e4b010d93445eb24017c8734d4a6c0de5b8d35"
-            echo "Toolchain commit: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e"
-            echo "Kernel release: $(cat kernelrelease.txt)"
-            echo "CPU governor default: schedutil"
-            echo "Schedutil up/down rate limits: 1000/5000 us"
-            echo "Touch boost: 1209600 kHz for 80 ms"
-            echo "Performance-cluster boost ceiling preserved: 2208000 kHz"
-            echo "Performance-cluster minimum preserved: 806400 kHz"
-            echo "WALT, SchedTune, CPU Boost and CPU Input Boost: enabled"
-            echo "GPU driver: Qualcomm KGSL; SM6150 GPU clock controller enabled"
-            echo "GPU frequency bins and thermal device tree: unchanged from release source"
+            echo 'Source: karthik558/MsM-4.14-RyZeN'
+            echo 'Source commit: 91e4b010d93445eb24017c8734d4a6c0de5b8d35'
+            echo 'Toolchain commit: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e'
+            echo "Kernel release: $(cat ../kernelrelease.txt)"
+            echo 'Default CPU governor: schedutil (ROM init may override)'
+            echo 'Touch input boost: 1209600 kHz for 64 ms on performance cluster'
+            echo 'WALT, SchedTune, CPU Boost and CPU Input Boost: enabled'
+            echo 'CPU performance-cluster minimum: 806400 kHz (unchanged)'
+            echo 'GPU frequency bins and thermal device tree: unchanged'
+            echo 'No GPU overclock, CPU overclock, voltage change, or thermal-limit increase'
             echo "Original DTBO SHA256: $dtbo_before"
             echo "Packaged DTBO SHA256: $dtbo_after"
             echo "Built Image SHA256: $image_expected"
             echo "Packaged Image SHA256: $image_after"
-          } > BUILD-MANIFEST.txt
-          sha256sum "$ZIP" > SHA256SUMS.txt
+            echo 'All installer files other than Image.gz-dtb: byte-identical to original'
+          } > ../BUILD-MANIFEST.txt
+          sha256sum "$ZIP" > ../SHA256SUMS.txt
 
-      - name: Publish flashable ZIP and complete verification evidence
+      - name: Publish verified flashable ZIP and build evidence
         uses: actions/upload-artifact@v4
         with:
-          name: ryzen-violet-gaming-tuned-v1
+          name: ryzen-violet-gaming-tuned-v2
           path: |
-            RyZeN-violet-Q-Gaming-Tuned-v1.zip
+            RyZeN-violet-Q-Gaming-Tuned-v2.zip
             SHA256SUMS.txt
             BUILD-MANIFEST.txt
             final.config
@@ -160,106 +222,6 @@ jobs:
             clang-version.txt
             Image.sha256
             original-zip-list.txt
-          retention-days: 3
- out/.config
-          grep -q '^CONFIG_SCHED_WALT=y$' out/.config
-          grep -q '^CONFIG_SCHED_TUNE=y$' out/.config
-          grep -q '^CONFIG_CPU_BOOST=y$' out/.config
-          grep -q '^CONFIG_CPU_INPUT_BOOST=y$' out/.config
-          grep -q '^CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y$' out/.config
-          grep -q '^CONFIG_SCHEDUTIL_UP_RATE_LIMIT=1000$' out/.config
-          grep -q '^CONFIG_SCHEDUTIL_DOWN_RATE_LIMIT=5000$' out/.config
-          grep -q '^CONFIG_INPUT_BOOST_FREQ_PERF=1209600$' out/.config
-          grep -q '^CONFIG_INPUT_BOOST_DURATION_MS=80$' out/.config
-          grep -q '^CONFIG_MAX_BOOST_FREQ_PERF=2208000$' out/.config
-          grep -q '^CONFIG_CPU_FREQ_MIN_PERF=806400$' out/.config
-          grep -q '^CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y$' out/.config
-          grep -q '^CONFIG_BUILD_ARM64_DT_OVERLAY=y$' out/.config
-          grep -q '^CONFIG_LOCALVERSION="-RyZeN-Q"$' out/.config
-          grep -q '^CONFIG_QCOM_KGSL=y$' out/.config
-          grep -q '^CONFIG_MSM_GPUCC_SM6150=y$' out/.config
-          ! grep -q '^CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y$' out/.config
-
-          release="$(make -s O=out ARCH=arm64 kernelrelease)"
-          echo "$release" | tee kernelrelease.txt
-          case "$release" in 4.14.212-RyZeN-Q*) ;; *) echo "Unexpected kernel release: $release"; exit 1 ;; esac
-          cp out/.config final.config
-
-      - name: Build kernel image and device trees
-        run: |
-          make -j"$(nproc)" O=out ARCH=arm64 CC=clang LD=ld.lld LLVM=1 \
-            NM=llvm-nm OBJCOPY=llvm-objcopy STRIP=llvm-strip \
-            OBJDUMP=llvm-objdump READELF=llvm-readelf AR=llvm-ar \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            Image.gz-dtb dtbs
-          test -s out/arch/arm64/boot/Image.gz-dtb
-          file out/arch/arm64/boot/Image.gz-dtb
-          gzip -dc out/arch/arm64/boot/Image.gz-dtb | strings | grep -m1 'Linux version 4\.14\.212-RyZeN-Q'
-          sha256sum out/arch/arm64/boot/Image.gz-dtb > Image.sha256
-
-      - name: Package original installer and prove DTBO preservation
-        run: |
-          url='https://downloads.sourceforge.net/project/ryzen-kernel-2/RYZEN-KERNEL-VIOLET/Q/Q-STABLE/RyZeN-violet-Q-dtbo-20211116-0852.zip'
-          curl -fL --retry 4 --retry-delay 3 "$url" -o original-installer.zip
-          unzip -l original-installer.zip | tee original-zip-list.txt
-          mkdir package
-          unzip -q original-installer.zip -d package
-
-          mapfile -t kernel_files < <(find package -type f -name 'Image.gz-dtb')
-          test "${#kernel_files[@]}" -eq 1
-          kernel_rel="${kernel_files[0]#package/}"
-
-          mapfile -t dtbo_files < <(find package -type f -name 'dtbo.img')
-          test "${#dtbo_files[@]}" -eq 1
-          test -s "${dtbo_files[0]}"
-          dtbo_rel="${dtbo_files[0]#package/}"
-          dtbo_before="$(sha256sum "${dtbo_files[0]}" | awk '{print $1}')"
-
-          cp out/arch/arm64/boot/Image.gz-dtb "${kernel_files[0]}"
-          test -s "${kernel_files[0]}"
-
-          ZIP='RyZeN-violet-Q-Gaming-Tuned-v1.zip'
-          (cd package && zip -qr9 "../$ZIP" .)
-          unzip -t "$ZIP"
-
-          dtbo_after="$(unzip -p "$ZIP" "$dtbo_rel" | sha256sum | awk '{print $1}')"
-          test "$dtbo_before" = "$dtbo_after"
-          image_after="$(unzip -p "$ZIP" "$kernel_rel" | sha256sum | awk '{print $1}')"
-          image_expected="$(sha256sum out/arch/arm64/boot/Image.gz-dtb | awk '{print $1}')"
-          test "$image_after" = "$image_expected"
-
-          {
-            echo "Source: karthik558/MsM-4.14-RyZeN"
-            echo "Source commit: 91e4b010d93445eb24017c8734d4a6c0de5b8d35"
-            echo "Toolchain commit: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e"
-            echo "Kernel release: $(cat kernelrelease.txt)"
-            echo "CPU governor default: schedutil"
-            echo "Schedutil up/down rate limits: 1000/5000 us"
-            echo "Touch boost: 1209600 kHz for 80 ms"
-            echo "Performance-cluster boost ceiling preserved: 2208000 kHz"
-            echo "Performance-cluster minimum preserved: 806400 kHz"
-            echo "WALT, SchedTune, CPU Boost and CPU Input Boost: enabled"
-            echo "GPU driver: Qualcomm KGSL; SM6150 GPU clock controller enabled"
-            echo "GPU frequency bins and thermal device tree: unchanged from release source"
-            echo "Original DTBO SHA256: $dtbo_before"
-            echo "Packaged DTBO SHA256: $dtbo_after"
-            echo "Built Image SHA256: $image_expected"
-            echo "Packaged Image SHA256: $image_after"
-          } > BUILD-MANIFEST.txt
-          sha256sum "$ZIP" > SHA256SUMS.txt
-
-      - name: Publish flashable ZIP and complete verification evidence
-        uses: actions/upload-artifact@v4
-        with:
-          name: ryzen-violet-gaming-tuned-v1
-          path: |
-            RyZeN-violet-Q-Gaming-Tuned-v1.zip
-            SHA256SUMS.txt
-            BUILD-MANIFEST.txt
-            final.config
-            kernelrelease.txt
-            clang-version.txt
-            Image.sha256
-            original-zip-list.txt
-          retention-days: 3
+            preserved-files.before
+            preserved-files.after
+          retention-days: 7
