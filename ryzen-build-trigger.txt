@@ -1,1 +1,3 @@
 RyZeN Violet Gaming-Tuned v1 build request after verified upstream source, preserved stock OPPs and DTBO checksum validation.
+
+Controlled baseline v3 ZIP artifact path correction: 41cfafae9c86233fffdadae28249d0df1dce7bf9
