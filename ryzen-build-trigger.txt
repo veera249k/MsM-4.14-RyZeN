@@ -1,1 +1,1 @@
-Rebuild requested to validate DTBO metadata preservation.
+Single consolidated rebuild: corrected DTBO padding; build only once.
