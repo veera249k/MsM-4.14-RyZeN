@@ -7,3 +7,5 @@ Corrected fail-closed Violet config audit trigger: 2027-01-01T00:00+05:30
 Diagnostic validation rerun: 2027-01-01T02:18+05:30
 
 Kconfig sync validation rerun: 2027-01-01T02:20+05:30
+
+Linux 4.14 Kbuild target correction: 2027-01-01T02:21+05:30
