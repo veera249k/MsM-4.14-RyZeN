@@ -69,7 +69,7 @@ jobs:
           def resolve(out):
               log = subprocess.run(
                   ["make", f"O={out}", "ARCH=arm64", "oldconfig"],
-                  input="\\n" * 2048, text=True,
+                  input="\n" * 2048, text=True,
                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT
               )
               Path(f"../{out}-oldconfig.log").write_text(log.stdout, encoding="utf-8")
@@ -92,6 +92,7 @@ jobs:
               Path(f"../{name}").write_bytes((Path(out) / ".config").read_bytes())
           Path("../shipped-config-kernelrelease.txt").write_text(Path("../out-shipped-kernelrelease.tmp").read_text())
           Path("../source-config-kernelrelease.txt").write_text(Path("../out-source-kernelrelease.tmp").read_text())
+          PY
 
       - name: Compare performance-critical configuration provenance
         run: |
