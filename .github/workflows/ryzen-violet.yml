@@ -73,7 +73,32 @@ jobs:
           test "${#kernel_files[@]}" -eq 1
           cp out/arch/arm64/boot/Image.gz-dtb "${kernel_files[0]}"
           test -s "${kernel_files[0]}"
-          find package -type f -name 'dtbo.img' -print -quit | grep -q .
+          overlay='out/arch/arm64/boot/dts/xiaomi/violet-sm6150-overlay.dtbo'
+          test -s "$overlay"
+          # Rebuild Android DTBO v1 image around the overlay compiled from
+          # the exact same kernel source/config. Match the original image's
+          # single-entry, 4096-byte-page, zero-id/rev/custom layout.
+          python3 - "$overlay" "$(find package -type f -name 'dtbo.img' -print -quit)" <<'PY'
+          import os, struct, sys
+          src, dst = sys.argv[1:]
+          data = open(src, 'rb').read()
+          if len(data) < 40 or data[:4] != bytes.fromhex('d00dfeed'):
+              raise SystemExit('Built overlay is not a valid flattened device tree')
+          page = 4096
+          offset = 64
+          total = offset + len(data)
+          header = struct.pack('>8I', 0xd7b7ab1e, total, 32, 32, 1, 32, page, 0)
+          entry = struct.pack('>8I', len(data), offset, 0, 0, 0, 0, 0, 0)
+          image = header + entry + data
+          image += b'\\0' * ((-len(image)) % page)
+          with open(dst, 'wb') as f:
+              f.write(image)
+          print(f'Created DTBO v1: overlay={len(data)} bytes, image={len(image)} bytes')
+          # Validate header, entry bounds and embedded FDT magic.
+          h = struct.unpack('>8I', image[:32]); e = struct.unpack('>8I', image[32:64])
+          assert h[0] == 0xd7b7ab1e and h[2:7] == (32,32,1,32,page)
+          assert e[1] == 64 and e[0] == len(data) and image[e[1]:e[1]+4] == bytes.fromhex('d00dfeed')
+          PY
           (cd package && zip -qr9 ../RyZeN-violet-Q-2026-test.zip .)
           unzip -t RyZeN-violet-Q-2026-test.zip
           sha256sum RyZeN-violet-Q-2026-test.zip > SHA256SUMS.txt
