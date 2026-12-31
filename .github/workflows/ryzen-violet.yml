@@ -75,29 +75,43 @@ jobs:
           test -s "${kernel_files[0]}"
           overlay='out/arch/arm64/boot/dts/xiaomi/violet-sm6150-overlay.dtbo'
           test -s "$overlay"
-          # Rebuild Android DTBO v1 image around the overlay compiled from
-          # the exact same kernel source/config. Match the original image's
-          # single-entry, 4096-byte-page, zero-id/rev/custom layout.
+          # Rebuild Android DTBO using the exact overlay compiled with this
+          # kernel, while retaining the original package's board match metadata.
           python3 - "$overlay" "$(find package -type f -name 'dtbo.img' -print -quit)" <<'PY'
-          import os, struct, sys
+          import struct, sys
           src, dst = sys.argv[1:]
           data = open(src, 'rb').read()
+          original = open(dst, 'rb').read()
           if len(data) < 40 or data[:4] != bytes.fromhex('d00dfeed'):
               raise SystemExit('Built overlay is not a valid flattened device tree')
-          page = 4096
-          offset = 64
+          if len(original) < 64:
+              raise SystemExit('Original DTBO image is truncated')
+          h = struct.unpack('>8I', original[:32])
+          magic, old_total, hsize, esize, count, entries_off, page, version = h
+          if magic != 0xd7b7ab1e or hsize != 32 or esize != 32 or count != 1:
+              raise SystemExit(f'Unexpected original DTBO layout: {h!r}; refusing unsafe repack')
+          if page < 512 or page & (page - 1) or entries_off < hsize:
+              raise SystemExit('Original DTBO page/table layout is invalid')
+          old_entry = struct.unpack('>8I', original[entries_off:entries_off+esize])
+          size, old_offset, board_id, board_rev, *custom = old_entry
+          if old_offset + size > len(original) or original[old_offset:old_offset+4] != bytes.fromhex('d00dfeed'):
+              raise SystemExit('Original DTBO entry does not point to a valid FDT')
+          offset = (entries_off + esize + page - 1) // page * page
           total = offset + len(data)
-          header = struct.pack('>8I', 0xd7b7ab1e, total, 32, 32, 1, 32, page, 0)
-          entry = struct.pack('>8I', len(data), offset, 0, 0, 0, 0, 0, 0)
-          image = header + entry + data
-          image += b'\\0' * ((-len(image)) % page)
+          header = struct.pack('>8I', magic, total, hsize, esize, 1, entries_off, page, version)
+          entry = struct.pack('>8I', len(data), offset, board_id, board_rev, *custom)
+          image = bytearray(header + entry)
+          image.extend(b'\\0' * (offset - len(image)))
+          image.extend(data)
+          image.extend(b'\\0' * ((-len(image)) % page))
           with open(dst, 'wb') as f:
               f.write(image)
-          print(f'Created DTBO v1: overlay={len(data)} bytes, image={len(image)} bytes')
-          # Validate header, entry bounds and embedded FDT magic.
-          h = struct.unpack('>8I', image[:32]); e = struct.unpack('>8I', image[32:64])
-          assert h[0] == 0xd7b7ab1e and h[2:7] == (32,32,1,32,page)
-          assert e[1] == 64 and e[0] == len(data) and image[e[1]:e[1]+4] == bytes.fromhex('d00dfeed')
+          check = struct.unpack('>8I', image[:32])
+          ent = struct.unpack('>8I', image[entries_off:entries_off+esize])
+          assert check[0] == magic and check[2:] == (hsize, esize, 1, entries_off, page, version)
+          assert ent[0] == len(data) and ent[1] == offset and ent[2:] == (board_id, board_rev, *custom)
+          assert image[offset:offset+4] == bytes.fromhex('d00dfeed')
+          print(f'DTBO rebuilt: page={page}, board_id={board_id}, board_rev={board_rev}, custom={custom}, overlay={len(data)}, image={len(image)}')
           PY
           (cd package && zip -qr9 ../RyZeN-violet-Q-2026-test.zip .)
           unzip -t RyZeN-violet-Q-2026-test.zip
