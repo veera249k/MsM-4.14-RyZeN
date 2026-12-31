@@ -85,6 +85,10 @@ jobs:
           check_mask out-shipped/.config CONFIG_BIG_CPU_MASK 192 0xc0
           check_mask out-source/.config CONFIG_LITTLE_CPU_MASK 63 0x3f
           check_mask out-source/.config CONFIG_BIG_CPU_MASK 192 0xc0
+
+          # olddefconfig writes .config; syncconfig generates auto.conf.
+          make O=out-shipped ARCH=arm64 syncconfig
+          make O=out-source ARCH=arm64 syncconfig
           for f in out-shipped/include/config/auto.conf out-source/include/config/auto.conf; do
             if [ ! -s "$f" ]; then echo "FAIL: missing generated config $f"; find "$(dirname "$f")" -maxdepth 2 -type f -print || true; exit 1; fi
           done
