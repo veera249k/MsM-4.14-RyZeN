@@ -1,4 +1,4 @@
-name: RyZeN Violet Gaming-Tuned Build
+name: RyZeN Violet Controlled Baseline Build
 
 on:
   workflow_dispatch:
@@ -88,14 +88,14 @@ jobs:
           set -euo pipefail
           make O=out ARCH=arm64 vendor/violet-perf_defconfig
 
-          # Schedutil is the dynamic fallback governor; ROM init may set runtime tunables.
-          # Apply a supported big-cluster input-boost step without changing hardware limits.
-          # Preserve WALT, SchedTune, GPU OPPs, and the device thermal policy.
+          # Restore the upstream RyZeN-Q CPU policy exactly after the failed v2 experiment.
+          # The release defconfig relies on Kconfig's Performance default and specifies
+          # a 1094400 kHz big-cluster touch boost. Keep GPU, scheduler, and thermal
+          # policy untouched until device-side telemetry identifies a real bottleneck.
           scripts/config --file out/.config \
-            --disable CPU_FREQ_DEFAULT_GOV_PERFORMANCE \
-            --enable CPU_FREQ_DEFAULT_GOV_SCHEDUTIL \
-            --set-val INPUT_BOOST_FREQ_PERF 1209600 \
-            --set-val INPUT_BOOST_DURATION_MS 64
+            --enable CPU_FREQ_DEFAULT_GOV_PERFORMANCE \
+            --disable CPU_FREQ_DEFAULT_GOV_SCHEDUTIL \
+            --set-val INPUT_BOOST_FREQ_PERF 1094400
 
           make O=out ARCH=arm64 olddefconfig
 
@@ -116,10 +116,9 @@ jobs:
           require_config 'CONFIG_CPU_BOOST=y'
           require_config 'CONFIG_CPU_INPUT_BOOST=y'
           require_config 'CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y'
-          require_config 'CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y'
-          require_config 'CONFIG_INPUT_BOOST_FREQ_PERF=1209600'
-          require_config 'CONFIG_INPUT_BOOST_DURATION_MS=64'
-          require_config 'CONFIG_MAX_BOOST_FREQ_PERF=2208000'
+          require_config 'CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y'
+          require_config 'CONFIG_INPUT_BOOST_FREQ_PERF=1094400'
+                    require_config 'CONFIG_MAX_BOOST_FREQ_PERF=2208000'
           require_config 'CONFIG_CPU_FREQ_MIN_PERF=806400'
           require_config 'CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y'
           require_config 'CONFIG_BUILD_ARM64_DT_OVERLAY=y'
@@ -127,8 +126,8 @@ jobs:
           require_config 'CONFIG_QCOM_KGSL=y'
           require_config 'CONFIG_MSM_GPUCC_SM6150=y'
 
-          if grep -Fxq 'CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y' out/.config; then
-            echo 'Unexpected performance governor selected as default'
+          if grep -Fxq 'CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y' out/.config; then
+            echo 'Unexpected schedutil governor selected as default'
             exit 1
           fi
 
@@ -183,7 +182,7 @@ jobs:
           (cd ../package && find . -type f ! -name 'Image.gz-dtb' -print0 | sort -z | xargs -0 sha256sum) > ../preserved-files.after
           diff -u ../preserved-files.before ../preserved-files.after
 
-          ZIP='../RyZeN-violet-Q-Gaming-Tuned-v2.zip'
+          ZIP='../RyZeN-violet-Q-Controlled-Baseline-v3.zip'
           (cd ../package && zip -qr9 "$ZIP" .)
           unzip -t "$ZIP"
 
@@ -199,8 +198,8 @@ jobs:
             echo 'Source commit: 91e4b010d93445eb24017c8734d4a6c0de5b8d35'
             echo 'Toolchain commit: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e'
             echo "Kernel release: $(cat ../kernelrelease.txt)"
-            echo 'Default CPU governor: schedutil (ROM init may override)'
-            echo 'Touch input boost: 1209600 kHz for 64 ms on performance cluster'
+            echo 'Default CPU governor: Performance (ROM init may override)'
+            echo 'Touch input boost: 1094400 kHz for 64 ms on performance cluster'
             echo 'WALT, SchedTune, CPU Boost and CPU Input Boost: enabled'
             echo 'CPU performance-cluster minimum: 806400 kHz (unchanged)'
             echo 'GPU frequency bins and thermal device tree: unchanged'
@@ -216,7 +215,7 @@ jobs:
       - name: Publish verified flashable ZIP and build evidence
         uses: actions/upload-artifact@v4
         with:
-          name: ryzen-violet-gaming-tuned-v2
+          name: ryzen-violet-controlled-baseline-v3
           path: |
             RyZeN-violet-Q-Gaming-Tuned-v2.zip
             SHA256SUMS.txt
