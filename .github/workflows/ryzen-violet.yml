@@ -152,7 +152,11 @@ jobs:
             Image.gz-dtb dtbs
           test -s out/arch/arm64/boot/Image.gz-dtb
           file out/arch/arm64/boot/Image.gz-dtb
-          gzip -dc out/arch/arm64/boot/Image.gz-dtb | strings | grep -m1 'Linux version 4\.14\.212-RyZeN-Q'
+          # Image.gz-dtb is a gzip stream followed by an appended DTB; gzip reports
+          # trailing bytes even though the kernel payload itself decompresses correctly.
+          set +o pipefail
+          gzip -dc out/arch/arm64/boot/Image.gz-dtb 2>/dev/null | strings | grep -m1 'Linux version 4\.14\.212-RyZeN-Q'
+          set -o pipefail
           sha256sum out/arch/arm64/boot/Image.gz-dtb > ../Image.sha256
 
       - name: Package original installer and prove every other file is unchanged
