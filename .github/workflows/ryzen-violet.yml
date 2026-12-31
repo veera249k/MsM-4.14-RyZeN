@@ -182,8 +182,8 @@ jobs:
           (cd ../package && find . -type f ! -name 'Image.gz-dtb' -print0 | sort -z | xargs -0 sha256sum) > ../preserved-files.after
           diff -u ../preserved-files.before ../preserved-files.after
 
-          ZIP='../RyZeN-violet-Q-Controlled-Baseline-v3.zip'
-          (cd ../package && zip -qr9 "$ZIP" .)
+          ZIP='RyZeN-violet-Q-Controlled-Baseline-v3.zip'
+          (cd ../package && zip -qr9 "../$ZIP" .)
           unzip -t "$ZIP"
 
           dtbo_after="$(unzip -p "$ZIP" "$dtbo_rel" | sha256sum | awk '{print $1}')"
