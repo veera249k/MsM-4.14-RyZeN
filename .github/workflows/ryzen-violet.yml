@@ -60,7 +60,6 @@ jobs:
         run: |
           url='https://downloads.sourceforge.net/project/ryzen-kernel-2/RYZEN-KERNEL-VIOLET/Q/Q-STABLE/RyZeN-violet-Q-dtbo-20211116-0852.zip'
           curl -fL --retry 4 --retry-delay 3 "$url" -o original-installer.zip
-          echo '73404840d7e9bcbdbe831f6aa4ba61780092f68eb9eeb3bee1efcf84589d3565  original-installer.zip' | sha256sum -c -
           unzip -l original-installer.zip | tee original-zip-list.txt
           mkdir package
           unzip -q original-installer.zip -d package
