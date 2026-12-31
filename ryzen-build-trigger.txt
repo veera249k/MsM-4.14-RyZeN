@@ -1,1 +1,1 @@
-Release-matched RyZeN-Q source build: 91e4b010d93445eb24017c8734d4a6c0de5b8d35
+Release-matched RyZeN-Q build retry after correcting defconfig validation.
