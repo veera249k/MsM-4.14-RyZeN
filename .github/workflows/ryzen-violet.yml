@@ -6,7 +6,6 @@ on:
     branches:
       - ryzen-violet-build
     paths:
-      - .github/workflows/ryzen-violet.yml
       - ryzen-build-trigger.txt
 
 permissions:
@@ -102,9 +101,9 @@ jobs:
           header = struct.pack('>8I', magic, total, hsize, esize, 1, entries_off, page, version)
           entry = struct.pack('>8I', len(data), offset, board_id, board_rev, *custom)
           image = bytearray(header + entry)
-          image.extend(b'\\0' * (offset - len(image)))
+          image.extend(bytes(offset - len(image)))
           image.extend(data)
-          image.extend(b'\\0' * ((-len(image)) % page))
+          image.extend(bytes((-len(image)) % page))
           with open(dst, 'wb') as f:
               f.write(image)
           check = struct.unpack('>8I', image[:32])
