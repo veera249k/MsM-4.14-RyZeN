@@ -1,1 +1,1 @@
-Single consolidated rebuild: corrected DTBO padding; build only once.
+Release-matched RyZeN-Q source build: 91e4b010d93445eb24017c8734d4a6c0de5b8d35
