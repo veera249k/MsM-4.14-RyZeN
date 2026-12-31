@@ -2,4 +2,4 @@ RyZeN Violet Gaming-Tuned v1 build request after verified upstream source, prese
 
 Controlled baseline v3 ZIP artifact path correction: 41cfafae9c86233fffdadae28249d0df1dce7bf9
 
-Release configuration provenance audit trigger: 2026-12-31T16:00+05:30
+Corrected fail-closed Violet config audit trigger: 2027-01-01T00:00+05:30
