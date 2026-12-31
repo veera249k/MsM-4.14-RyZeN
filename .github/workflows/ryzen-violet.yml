@@ -1,0 +1,85 @@
+name: RyZeN Violet Android 10 Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ryzen-violet-build
+    paths:
+      - .github/workflows/ryzen-violet.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout verified RyZeN source
+        uses: actions/checkout@v4
+        with:
+          ref: dc7b6719c01edd8f8df658922ee23a10abcea524
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev lz4 python3 zip unzip
+
+      - name: Fetch pinned Proton Clang 13
+        run: |
+          git init toolchain
+          git -C toolchain remote add origin https://github.com/kdrag0n/proton-clang.git
+          git -C toolchain fetch --depth=1 origin b4fd512c
+          git -C toolchain checkout --detach FETCH_HEAD
+          echo "$GITHUB_WORKSPACE/toolchain/bin" >> "$GITHUB_PATH"
+          toolchain/bin/clang --version | tee clang-version.txt
+          grep -q '13\.0\.0' clang-version.txt
+
+      - name: Configure Violet performance kernel
+        run: |
+          make O=out ARCH=arm64 vendor/violet-perf_defconfig
+          grep -q '^CONFIG_MACH_XIAOMI_F7B=y$' out/.config
+          grep -q '^CONFIG_SCHED_WALT=y$' out/.config
+          grep -q '^CONFIG_SCHED_TUNE=y$' out/.config
+          grep -q '^CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y$' out/.config
+          grep -q '^CONFIG_BUILD_ARM64_DT_OVERLAY=y$' out/.config
+
+      - name: Build kernel image and device trees
+        run: |
+          make -j"$(nproc)" O=out ARCH=arm64 CC=clang LD=ld.lld LLVM=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            Image.gz-dtb dtbs
+          test -s out/arch/arm64/boot/Image.gz-dtb
+          file out/arch/arm64/boot/Image.gz-dtb
+          find out/arch/arm64/boot -type f \( -name '*.dtb' -o -name '*.dtbo' \) -print
+
+      - name: Download and verify original Android 10 RyZeN installer
+        run: |
+          url='https://downloads.sourceforge.net/project/ryzen-kernel-2/RYZEN-KERNEL-VIOLET/Q/Q-STABLE/RyZeN-violet-Q-dtbo-20211116-0852.zip'
+          curl -fL --retry 4 --retry-delay 3 "$url" -o original-installer.zip
+          echo '73404840d7e9bcbdbe831f6aa4ba61780092f68eb9eeb3bee1efcf84589d3565  original-installer.zip' | sha256sum -c -
+          unzip -l original-installer.zip | tee original-zip-list.txt
+          mkdir package
+          unzip -q original-installer.zip -d package
+          mapfile -t kernel_files < <(find package -type f -name 'Image.gz-dtb')
+          test "${#kernel_files[@]}" -eq 1
+          cp out/arch/arm64/boot/Image.gz-dtb "${kernel_files[0]}"
+          test -s "${kernel_files[0]}"
+          find package -type f -name 'dtbo.img' -print -quit | grep -q .
+          (cd package && zip -qr9 ../RyZeN-violet-Q-2026-test.zip .)
+          unzip -t RyZeN-violet-Q-2026-test.zip
+          sha256sum RyZeN-violet-Q-2026-test.zip > SHA256SUMS.txt
+
+      - name: Publish flashable test ZIP and build evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ryzen-violet-android10-test
+          path: |
+            RyZeN-violet-Q-2026-test.zip
+            SHA256SUMS.txt
+            clang-version.txt
+            original-zip-list.txt
+          retention-days: 14
