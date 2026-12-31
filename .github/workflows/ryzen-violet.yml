@@ -1,4 +1,4 @@
-name: RyZeN Violet Android 10 Release-Matched Build
+name: RyZeN Violet Gaming-Tuned Build
 on:
   workflow_dispatch:
   push:
@@ -38,18 +38,45 @@ jobs:
           toolchain/bin/clang --version | tee clang-version.txt
           grep -q '13\.0\.0' clang-version.txt
 
-      - name: Configure release-matched Violet kernel
+      - name: Configure and verify gaming profile
         run: |
           make O=out ARCH=arm64 vendor/violet-perf_defconfig
+
+          # Keep the release's WALT/SchedTune/CPU-boost implementation.
+          # Use schedutil with quicker upward response and a modest down-rate hold.
+          # Raise only the short touchscreen boost; do not raise hardware OPP ceilings.
+          scripts/config --file out/.config \
+            --enable CPU_FREQ_DEFAULT_GOV_SCHEDUTIL \
+            --set-val SCHEDUTIL_UP_RATE_LIMIT 1000 \
+            --set-val SCHEDUTIL_DOWN_RATE_LIMIT 5000 \
+            --set-val INPUT_BOOST_FREQ_PERF 1209600 \
+            --set-val INPUT_BOOST_DURATION_MS 80
+
+          make O=out ARCH=arm64 olddefconfig
+
           grep -q '^CONFIG_TOUCHSCREEN_NVT_F7B=y$' out/.config
           grep -q '^CONFIG_SCHED_WALT=y$' out/.config
           grep -q '^CONFIG_SCHED_TUNE=y$' out/.config
+          grep -q '^CONFIG_CPU_BOOST=y$' out/.config
+          grep -q '^CONFIG_CPU_INPUT_BOOST=y$' out/.config
+          grep -q '^CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y$' out/.config
+          grep -q '^CONFIG_SCHEDUTIL_UP_RATE_LIMIT=1000$' out/.config
+          grep -q '^CONFIG_SCHEDUTIL_DOWN_RATE_LIMIT=5000$' out/.config
+          grep -q '^CONFIG_INPUT_BOOST_FREQ_PERF=1209600$' out/.config
+          grep -q '^CONFIG_INPUT_BOOST_DURATION_MS=80$' out/.config
+          grep -q '^CONFIG_MAX_BOOST_FREQ_PERF=2208000$' out/.config
+          grep -q '^CONFIG_CPU_FREQ_MIN_PERF=806400$' out/.config
           grep -q '^CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y$' out/.config
           grep -q '^CONFIG_BUILD_ARM64_DT_OVERLAY=y$' out/.config
           grep -q '^CONFIG_LOCALVERSION="-RyZeN-Q"$' out/.config
+          grep -q '^CONFIG_QCOM_KGSL=y$' out/.config
+          grep -q '^CONFIG_MSM_GPUCC_SM6150=y$' out/.config
+          ! grep -q '^CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y$' out/.config
+
           release="$(make -s O=out ARCH=arm64 kernelrelease)"
-          echo "Kernel release: $release"
+          echo "$release" | tee kernelrelease.txt
           case "$release" in 4.14.212-RyZeN-Q*) ;; *) echo "Unexpected kernel release: $release"; exit 1 ;; esac
+          cp out/.config final.config
 
       - name: Build kernel image and device trees
         run: |
@@ -62,33 +89,70 @@ jobs:
           test -s out/arch/arm64/boot/Image.gz-dtb
           file out/arch/arm64/boot/Image.gz-dtb
           gzip -dc out/arch/arm64/boot/Image.gz-dtb | strings | grep -m1 'Linux version 4\.14\.212-RyZeN-Q'
+          sha256sum out/arch/arm64/boot/Image.gz-dtb > Image.sha256
 
-      - name: Package original installer with new kernel only
+      - name: Package original installer and prove DTBO preservation
         run: |
           url='https://downloads.sourceforge.net/project/ryzen-kernel-2/RYZEN-KERNEL-VIOLET/Q/Q-STABLE/RyZeN-violet-Q-dtbo-20211116-0852.zip'
           curl -fL --retry 4 --retry-delay 3 "$url" -o original-installer.zip
           unzip -l original-installer.zip | tee original-zip-list.txt
           mkdir package
           unzip -q original-installer.zip -d package
+
           mapfile -t kernel_files < <(find package -type f -name 'Image.gz-dtb')
           test "${#kernel_files[@]}" -eq 1
-          cp out/arch/arm64/boot/Image.gz-dtb "${kernel_files[0]}"
-          test -s "${kernel_files[0]}"
+          kernel_rel="${kernel_files[0]#package/}"
+
           mapfile -t dtbo_files < <(find package -type f -name 'dtbo.img')
           test "${#dtbo_files[@]}" -eq 1
           test -s "${dtbo_files[0]}"
-          ZIP='RyZeN-violet-Q-release-matched.zip'
+          dtbo_rel="${dtbo_files[0]#package/}"
+          dtbo_before="$(sha256sum "${dtbo_files[0]}" | awk '{print $1}')"
+
+          cp out/arch/arm64/boot/Image.gz-dtb "${kernel_files[0]}"
+          test -s "${kernel_files[0]}"
+
+          ZIP='RyZeN-violet-Q-Gaming-Tuned-v1.zip'
           (cd package && zip -qr9 "../$ZIP" .)
           unzip -t "$ZIP"
+
+          dtbo_after="$(unzip -p "$ZIP" "$dtbo_rel" | sha256sum | awk '{print $1}')"
+          test "$dtbo_before" = "$dtbo_after"
+          image_after="$(unzip -p "$ZIP" "$kernel_rel" | sha256sum | awk '{print $1}')"
+          image_expected="$(sha256sum out/arch/arm64/boot/Image.gz-dtb | awk '{print $1}')"
+          test "$image_after" = "$image_expected"
+
+          {
+            echo "Source: karthik558/MsM-4.14-RyZeN"
+            echo "Source commit: 91e4b010d93445eb24017c8734d4a6c0de5b8d35"
+            echo "Toolchain commit: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e"
+            echo "Kernel release: $(cat kernelrelease.txt)"
+            echo "CPU governor default: schedutil"
+            echo "Schedutil up/down rate limits: 1000/5000 us"
+            echo "Touch boost: 1209600 kHz for 80 ms"
+            echo "Performance-cluster boost ceiling preserved: 2208000 kHz"
+            echo "Performance-cluster minimum preserved: 806400 kHz"
+            echo "WALT, SchedTune, CPU Boost and CPU Input Boost: enabled"
+            echo "GPU driver: Qualcomm KGSL; SM6150 GPU clock controller enabled"
+            echo "GPU frequency bins and thermal device tree: unchanged from release source"
+            echo "Original DTBO SHA256: $dtbo_before"
+            echo "Packaged DTBO SHA256: $dtbo_after"
+            echo "Built Image SHA256: $image_expected"
+            echo "Packaged Image SHA256: $image_after"
+          } > BUILD-MANIFEST.txt
           sha256sum "$ZIP" > SHA256SUMS.txt
 
-      - name: Publish one flashable ZIP and verification evidence
+      - name: Publish flashable ZIP and complete verification evidence
         uses: actions/upload-artifact@v4
         with:
-          name: ryzen-violet-android10-release-matched
+          name: ryzen-violet-gaming-tuned-v1
           path: |
-            RyZeN-violet-Q-release-matched.zip
+            RyZeN-violet-Q-Gaming-Tuned-v1.zip
             SHA256SUMS.txt
+            BUILD-MANIFEST.txt
+            final.config
+            kernelrelease.txt
             clang-version.txt
+            Image.sha256
             original-zip-list.txt
           retention-days: 3
