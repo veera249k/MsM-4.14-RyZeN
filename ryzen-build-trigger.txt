@@ -1,1 +1,1 @@
-Release-matched RyZeN-Q build retry after correcting defconfig validation.
+RyZeN Violet Gaming-Tuned v1 build request after verified upstream source, preserved stock OPPs and DTBO checksum validation.
