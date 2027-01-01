@@ -66,6 +66,31 @@ jobs:
           test -s ../shipped-image.config
           grep -q '^CONFIG_IKCONFIG=y$' ../shipped-image.config
 
+          # Preserve and validate the original release's appended DTB payload.
+          python3 - "${images[0]}" ../original-appended-dtbs.bin <<'PY'
+          import pathlib, struct, sys, zlib
+          src, dst = map(pathlib.Path, sys.argv[1:])
+          data = src.read_bytes()
+          dec = zlib.decompressobj(31)
+          dec.decompress(data)
+          if not dec.eof:
+              raise SystemExit("Original Image.gz stream is incomplete")
+          dtbs = dec.unused_data
+          if not dtbs:
+              raise SystemExit("Original image has no appended DTB payload")
+          pos = 0
+          count = 0
+          while pos + 8 <= len(dtbs):
+              magic, total = struct.unpack_from(">II", dtbs, pos)
+              if magic != 0xd00dfeed or total < 40 or pos + total > len(dtbs):
+                  break
+              pos += total
+              count += 1
+          if pos != len(dtbs) or count == 0:
+              raise SystemExit(f"Invalid appended DTB payload: parsed {count}, consumed {pos}/{len(dtbs)} bytes")
+          dst.write_bytes(dtbs)
+          print(f"Preserved {count} original DTB blob(s), {len(dtbs)} bytes")
+          PY
           mkdir -p out
           cp ../shipped-image.config out/.config
           # The release config predates these required Violet CPU mask symbols.
@@ -94,12 +119,15 @@ jobs:
         working-directory: kernel-source
         run: |
           set -euo pipefail
+          # Image.gz avoids this tree's unrelated all-board DTB dependency.
           make -j"$(nproc)" O=out ARCH=arm64 CC=clang LD=ld.lld LLVM=1 \
             NM=llvm-nm OBJCOPY=llvm-objcopy STRIP=llvm-strip \
             OBJDUMP=llvm-objdump READELF=llvm-readelf AR=llvm-ar \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            Image.gz-dtb
+            Image.gz
+          test -s out/arch/arm64/boot/Image.gz
+          cat out/arch/arm64/boot/Image.gz ../original-appended-dtbs.bin > out/arch/arm64/boot/Image.gz-dtb
           test -s out/arch/arm64/boot/Image.gz-dtb
           set +o pipefail
           gzip -dc out/arch/arm64/boot/Image.gz-dtb 2>/dev/null | strings | grep -m1 'Linux version 4\.14\.212-RyZeN-Q'
@@ -141,6 +169,7 @@ jobs:
             echo "Built Image SHA256: $image_expected"
             echo "Packaged Image SHA256: $image_after"
             echo 'All installer files except Image.gz-dtb verified byte-identical'
+            echo 'Original appended DTB payload validated and preserved byte-for-byte'
             echo 'This is a release-config control build, not yet a proven performance upgrade.'
           } > ../BUILD-MANIFEST.txt
           sha256sum "$ZIP" > ../SHA256SUMS.txt
